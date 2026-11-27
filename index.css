@@ -67,40 +67,6 @@ body {
     color: var(--brand);
 }
 
-.tabs {
-    display: flex;
-    gap: 12px;
-    justify-content: center;
-    margin-bottom: 28px;
-    flex-wrap: wrap;
-}
-
-.tab-btn {
-    border: none;
-    background: rgba(255, 255, 255, 0.12);
-    color: white;
-    font-weight: 700;
-    border-radius: 999px;
-    padding: 12px 22px;
-    cursor: pointer;
-    transition: 0.3s ease;
-    backdrop-filter: blur(8px);
-}
-
-.tab-btn.active {
-    background: var(--brand);
-    color: var(--dark);
-    box-shadow: 0 10px 20px rgba(0, 209, 178, 0.2);
-}
-
-.tab-panel {
-    display: none;
-}
-
-.tab-panel.active {
-    display: block;
-}
-
 /* Layout do Dashboard */
 .dashboard {
     display: grid;
@@ -662,10 +628,6 @@ input:focus, select:focus { outline: none; }
     min-width: 180px;
 }
 
-.profile-save-btn {
-    margin-top: 18px;
-}
-
 .cost-card {
     margin-top: 20px;
 }
@@ -756,7 +718,6 @@ input:focus, select:focus { outline: none; }
     }
 
     .background-gradient,
-    .tabs,
     .main-header,
     .dashboard,
     .input-section,
@@ -1175,6 +1136,14 @@ input:focus, select:focus { outline: none; }
     letter-spacing: -0.055em;
 }
 
+#catalogView .page-section-heading h2,
+#salesView .page-section-heading h2,
+#customersView .page-section-heading h2,
+#teamView .page-section-heading h2,
+#statementView .page-section-heading h2 {
+    color: white;
+}
+
 .page-section-heading > p {
     color: #788196;
     font-size: 0.89rem;
@@ -1225,6 +1194,7 @@ input:focus, select:focus { outline: none; }
 .management-form,
 .catalog-results,
 .team-results,
+.customer-results,
 .sales-results {
     min-width: 0;
     padding: 24px;
@@ -1360,6 +1330,7 @@ input:focus, select:focus { outline: none; }
 }
 
 .product-list,
+.customer-list,
 .team-list,
 .sales-list {
     display: grid;
@@ -1633,7 +1604,17 @@ input:focus, select:focus { outline: none; }
     color: #198252;
 }
 
+.billing-status.status-em_dia {
+    background: #e9f7ef;
+    color: #198252;
+}
+
 .sale-status.status-pendente {
+    background: #fff5e8;
+    color: #ad721c;
+}
+
+.billing-status.status-pendente {
     background: #fff5e8;
     color: #ad721c;
 }
@@ -1664,6 +1645,10 @@ input:focus, select:focus { outline: none; }
     padding: 15px;
     border: 1px solid #edf0f5;
     border-radius: 14px;
+}
+
+.customer-card {
+    align-items: start;
 }
 
 .team-card-identity {
@@ -1758,6 +1743,7 @@ input:focus, select:focus { outline: none; }
 
     .catalog-results,
     .sales-results,
+    .customer-results,
     .team-results {
         order: 1;
     }
@@ -1858,6 +1844,7 @@ input:focus, select:focus { outline: none; }
     .management-form,
     .catalog-results,
     .sales-results,
+    .customer-results,
     .team-results {
         padding: 17px;
         border-radius: 16px;
@@ -2069,6 +2056,21 @@ input:focus, select:focus { outline: none; }
     font-weight: 700;
 }
 
+.finance-print-summary {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px 16px;
+    margin: 20px 0;
+}
+
+.finance-print-summary dt {
+    font-weight: 700;
+}
+
+.finance-print-summary dd {
+    margin: 0;
+}
+
 .price-print-table {
     width: 100%;
     border-collapse: collapse;
@@ -2079,10 +2081,21 @@ input:focus, select:focus { outline: none; }
     padding: 12px;
     border-bottom: 1px solid #dbe2ea;
     text-align: right;
+    vertical-align: top;
 }
 
 .price-print-table th:first-child {
     text-align: left;
+}
+
+.finance-print-table th,
+.finance-print-table td {
+    text-align: left;
+}
+
+.finance-print-table th:last-child,
+.finance-print-table td:last-child {
+    text-align: right;
 }
 
 .price-print-total {
@@ -2107,6 +2120,18 @@ input:focus, select:focus { outline: none; }
 }
 
 @media print {
+    @page {
+        size: landscape;
+        margin: 14mm;
+    }
+
+    body {
+        color: #0f172a;
+        background: white;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+    }
+
     body > * {
         display: none !important;
     }
@@ -2117,9 +2142,27 @@ input:focus, select:focus { outline: none; }
         left: 0;
         display: block !important;
         width: 100%;
-        padding: 24px;
+        padding: 0;
         color: #0f172a;
         background: white;
         font-family: Arial, sans-serif;
+    }
+
+    .price-print-details,
+    .finance-print-summary {
+        font-size: 0.9rem;
+    }
+
+    .price-print-table {
+        font-size: 0.82rem;
+    }
+
+    .price-print-table thead {
+        display: table-header-group;
+    }
+
+    .price-print-table tr {
+        break-inside: avoid;
+        page-break-inside: avoid;
     }
 }
