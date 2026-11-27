@@ -1,5 +1,6 @@
 const STORAGE_USERS = 'infinity_users';
 const STORAGE_SESSION = 'infinity_session';
+const STORAGE_DEMO_ID = 'infinity_demo_id';
 
 const months = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
 
@@ -7,6 +8,7 @@ let registeredCosts = [];
 let transactions = [];
 let products = [];
 let sales = [];
+let customers = [];
 let teamMembers = [];
 let pricingHistory = [];
 let lastCalculation = null;
@@ -133,7 +135,7 @@ function calculate() {
         calculatedAt: new Date().toISOString()
     };
 
-    animateValue('final-price', finalPriceCents / 100);
+    setPriceDisplay('final-price', finalPriceCents / 100);
     document.getElementById('total-cost-view').textContent = formatCurrency(totalCostCents / 100);
     document.getElementById('profit-view').textContent = formatCurrency(profitCents / 100);
     renderPriceBreakdown(lastCalculation);
@@ -142,7 +144,7 @@ function calculate() {
     return true;
 }
 
-function animateValue(id, value) {
+function setPriceDisplay(id, value) {
     const obj = document.getElementById(id);
     obj.innerText = value.toLocaleString('pt-BR', {
         minimumFractionDigits: 2,
@@ -180,6 +182,36 @@ function setSessionUser(user) {
     localStorage.setItem(STORAGE_SESSION, JSON.stringify(safeUser));
 }
 
+function isDemoEmail(email) {
+    return typeof email === 'string' && /^demo-[0-9a-f]{32}@example\.invalid$/.test(email);
+}
+
+function getDemoUser(loginEmail) {
+    let demoId = localStorage.getItem(STORAGE_DEMO_ID);
+    if (!/^[0-9a-f]{32}$/.test(demoId || '')) {
+        const randomBytes = new Uint8Array(16);
+        window.crypto.getRandomValues(randomBytes);
+        demoId = Array.from(randomBytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+        localStorage.setItem(STORAGE_DEMO_ID, demoId);
+    }
+
+    const displayName = loginEmail
+        .slice(0, loginEmail.indexOf('@'))
+        .split(/[._+-]+/)
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toLocaleUpperCase('pt-BR') + part.slice(1))
+        .join(' ') || 'Usuário';
+
+    return {
+        name: displayName,
+        document: 'Não informado',
+        email: `demo-${demoId}@example.invalid`,
+        phone: '',
+        address: '',
+        isDemo: true
+    };
+}
+
 function clearSessionUser() {
     localStorage.removeItem(STORAGE_SESSION);
 }
@@ -194,6 +226,7 @@ function showAuthView() {
     transactions = [];
     products = [];
     sales = [];
+    customers = [];
     teamMembers = [];
     pricingHistory = [];
     lastCalculation = null;
@@ -249,6 +282,19 @@ async function restoreSessionUser() {
         return;
     }
 
+    if (storedUser.isDemo && isDemoEmail(storedUser.email)) {
+        try {
+            await showAppView();
+            renderProfileForm();
+        } catch (error) {
+            console.error('Não foi possível restaurar a demonstração.', error);
+            clearSessionUser();
+            showAuthView();
+            alert(`Não foi possível carregar a demonstração: ${error.message}`);
+        }
+        return;
+    }
+
     try {
         let payload;
         try {
@@ -261,7 +307,7 @@ async function restoreSessionUser() {
                 (user) => user.email?.toLowerCase() === storedUser.email.toLowerCase()
             );
             const password = storedUser.password || legacyUser?.password;
-            if (!password) throw new Error('Entre novamente para salvar os dados da sua conta no banco SQLite.');
+            if (!password) throw new Error('Entre novamente para salvar os dados da sua conta no banco local.');
             payload = await requestTransactions('/api/auth/register', {
                 method: 'POST',
                 body: JSON.stringify({
@@ -280,7 +326,7 @@ async function restoreSessionUser() {
         await showAppView();
         renderProfileForm();
     } catch (error) {
-        console.error('Não foi possível restaurar a conta do banco SQLite.', error);
+        console.error('Não foi possível restaurar a conta do banco local.', error);
         clearSessionUser();
         showAuthView();
         alert(`Não foi possível carregar sua conta: ${error.message}`);
@@ -304,6 +350,7 @@ function renderProfileForm() {
     const user = getSessionUser();
     if (!user) return;
 
+    document.getElementById('updateProfileBtn').classList.toggle('hidden', user.isDemo === true);
     document.getElementById('welcomeUser').textContent = `Olá, ${user.name ? user.name.split(' ')[0] : 'usuário'}`;
     document.getElementById('profileName').value = user.name || '';
     document.getElementById('profileDocument').value = user.document || '';
@@ -312,59 +359,32 @@ function renderProfileForm() {
     document.getElementById('profileAddress').value = user.address || '';
 }
 
-async function authenticateAccount(email, password) {
-    let accountExists = false;
-    try {
-        await requestTransactions(`/api/account?email=${encodeURIComponent(email)}`);
-        accountExists = true;
-    } catch (error) {
-        if (error.status !== 404) throw error;
-    }
-
-    if (accountExists) {
-        const payload = await requestTransactions('/api/auth/login', {
-            method: 'POST',
-            body: JSON.stringify({ email, password })
-        });
-        return payload.user;
-    }
-
-    const legacyUser = getUsers().find((user) => user.email?.toLowerCase() === email);
-    const fallbackName = email.split('@')[0].replace(/[._-]/g, ' ');
-    const payload = await requestTransactions('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({
-            name: legacyUser?.name || fallbackName,
-            document: legacyUser?.document || 'Não informado',
-            email,
-            phone: legacyUser?.phone || '',
-            address: legacyUser?.address || '',
-            password
-        })
-    });
-    return payload.user;
-}
-
 async function handleLogin(event) {
     event.preventDefault();
 
     const email = document.getElementById('loginEmail').value.trim().toLowerCase();
-    const password = document.getElementById('loginPassword').value.trim();
+    const password = document.getElementById('loginPassword').value;
 
     if (!email || !password) {
         alert('Preencha e-mail e senha para continuar.');
         return;
     }
 
+    await handleDemoLogin(email);
+    document.getElementById('loginForm').reset();
+}
+
+async function handleDemoLogin(email) {
     try {
-        const user = await authenticateAccount(email, password);
+        const user = getDemoUser(email);
         setSessionUser(user);
-        removeLegacyUser(user.email);
         await showAppView();
         renderProfileForm();
-        document.getElementById('loginForm').reset();
     } catch (error) {
-        alert(`Não foi possível entrar: ${error.message}`);
+        console.error('Não foi possível iniciar a demonstração.', error);
+        clearSessionUser();
+        showAuthView();
+        alert(`Não foi possível iniciar a demonstração: ${error.message}`);
     }
 }
 
@@ -404,7 +424,6 @@ async function handleRegister(event) {
         document.getElementById('registerForm').reset();
         await showAppView();
         renderProfileForm();
-        alert('Cadastro realizado com sucesso!');
     } catch (error) {
         alert(`Não foi possível cadastrar: ${error.message}`);
     }
@@ -580,7 +599,7 @@ function schedulePricingDraftSave() {
         enqueuePricingDraftSave(email, draft)
             .then(() => {
                 if (email === getCurrentUserEmail()) {
-                    showPricingDraftMessage('Rascunho salvo no banco SQLite.');
+                    showPricingDraftMessage('Rascunho salvo no banco local.');
                 }
             })
             .catch((error) => showPricingDraftError(email, error));
@@ -599,7 +618,7 @@ function enqueuePricingDraftSave(email, draft) {
 }
 
 function showPricingDraftError(email, error) {
-    console.error('Não foi possível salvar o rascunho no SQLite.', error);
+    console.error('Não foi possível salvar o rascunho no banco local.', error);
     if (email === getCurrentUserEmail()) {
         showPricingDraftMessage(`Não foi possível salvar o rascunho: ${error.message}`, true);
     }
@@ -612,7 +631,7 @@ async function flushPricingDraftSave() {
     if (!email) return;
     try {
         await enqueuePricingDraftSave(email, getCalculatorDraft());
-        showPricingDraftMessage('Rascunho salvo no banco SQLite.');
+        showPricingDraftMessage('Rascunho salvo no banco local.');
     } catch (error) {
         showPricingDraftError(email, error);
         throw error;
@@ -635,9 +654,9 @@ async function loadPricingDraft() {
         renderCostTable();
         calculate();
         calculatorDraftDirty = false;
-        showPricingDraftMessage('Rascunho carregado do banco SQLite.');
+        showPricingDraftMessage('Rascunho carregado do banco local.');
     } catch (error) {
-        console.error('Não foi possível carregar o rascunho do SQLite.', error);
+        console.error('Não foi possível carregar o rascunho do banco local.', error);
         showPricingDraftMessage(`Não foi possível carregar o rascunho salvo: ${error.message}`, true);
     }
 }
@@ -715,7 +734,7 @@ async function loadPricingHistory() {
             }
             localStorage.removeItem(key);
         } catch (error) {
-            console.error('Não foi possível migrar o histórico antigo para o SQLite.', error);
+            console.error('Não foi possível migrar o histórico antigo para o banco local.', error);
             migrationError = `Não foi possível migrar o histórico antigo: ${error.message}. Os dados locais foram mantidos.`;
         }
     }
@@ -726,11 +745,11 @@ async function loadPricingHistory() {
         renderPriceHistory();
         showPriceHistoryMessage(migrationError, Boolean(migrationError));
     } catch (error) {
-        console.error('Não foi possível carregar o histórico do SQLite.', error);
+        console.error('Não foi possível carregar o histórico do banco local.', error);
         pricingHistory = [];
         renderPriceHistory();
         showPriceHistoryMessage(
-            migrationError || `Não foi possível carregar o histórico do banco SQLite: ${error.message}`,
+            migrationError || `Não foi possível carregar o histórico do banco local: ${error.message}`,
             true
         );
     }
@@ -807,15 +826,15 @@ async function savePricingCalculation() {
         editingCalculationId = null;
         document.getElementById('saveCalculationBtn').textContent = 'Salvar no histórico';
         document.getElementById('cancelCalculationEditBtn').classList.add('hidden');
-        animateValue('final-price', savedCalculation.finalPriceCents / 100);
+        setPriceDisplay('final-price', savedCalculation.finalPriceCents / 100);
         document.getElementById('total-cost-view').textContent = formatCurrency(savedCalculation.totalCostCents / 100);
         document.getElementById('profit-view').textContent =
             formatCurrency(savedCalculation.breakdown.profitCents / 100);
         renderPriceBreakdown(savedCalculation);
         renderPriceHistory();
-        showPriceHistoryMessage('Cálculo salvo no banco SQLite.', false);
+        showPriceHistoryMessage('Cálculo salvo no banco local.', false);
     } catch (error) {
-        showPriceHistoryMessage(`Não foi possível salvar o cálculo no banco SQLite: ${error.message}`, true);
+        showPriceHistoryMessage(`Não foi possível salvar o cálculo no banco local: ${error.message}`, true);
     }
 }
 
@@ -954,17 +973,7 @@ async function removeTransaction(id) {
 function renderTransactionTable() {
     const rows = getFilteredTransactions();
     const body = document.getElementById('transactionTableBody');
-    const totals = rows.reduce((summary, item) => {
-        const amountCents = Math.round(item.amount * 100);
-        if (item.status === 'pendente') {
-            summary.pending += amountCents;
-        } else if (item.type === 'entrada') {
-            summary.income += amountCents;
-        } else {
-            summary.expenses += amountCents;
-        }
-        return summary;
-    }, { income: 0, expenses: 0, pending: 0 });
+    const totals = summarizeTransactions(rows);
 
     document.getElementById('totalEntradas').textContent = formatCurrency(totals.income / 100);
     document.getElementById('totalSaidas').textContent = formatCurrency(totals.expenses / 100);
@@ -1022,6 +1031,20 @@ function renderTransactionTable() {
     });
 }
 
+function summarizeTransactions(rows) {
+    return rows.reduce((summary, item) => {
+        const amountCents = Math.round(item.amount * 100);
+        if (item.status === 'pendente') {
+            summary.pending += amountCents;
+        } else if (item.type === 'entrada') {
+            summary.income += amountCents;
+        } else {
+            summary.expenses += amountCents;
+        }
+        return summary;
+    }, { income: 0, expenses: 0, pending: 0 });
+}
+
 function exportExcel() {
     const rows = getFilteredTransactions();
     const header = ['Data', 'Tipo', 'Descrição', 'Categoria', 'Situação', 'Valor'];
@@ -1061,6 +1084,75 @@ function exportExcel() {
 }
 
 function exportPdf() {
+    const rows = getFilteredTransactions();
+    const totals = summarizeTransactions(rows);
+    const sheet = document.getElementById('pricePrintSheet');
+    const month = document.getElementById('monthFilter');
+    const year = document.getElementById('yearFilter');
+    const type = document.getElementById('typeFilter');
+    const selectedFilters = [
+        `Mês: ${month.options[month.selectedIndex].textContent}`,
+        `Ano: ${year.options[year.selectedIndex].textContent}`,
+        `Movimentação: ${type.options[type.selectedIndex].textContent}`
+    ];
+
+    sheet.replaceChildren(
+        makeElement('h1', '', 'Infinity Price'),
+        makeElement('p', 'price-print-subtitle', 'Extrato financeiro'),
+        makeElement('p', 'price-print-note', `Período do relatório: ${selectedFilters.join(' · ')}`),
+        makeElement('p', 'price-print-note', `Emitido em ${new Date().toLocaleDateString('pt-BR')}`)
+    );
+
+    const summary = document.createElement('dl');
+    summary.className = 'finance-print-summary';
+    [
+        ['Entradas confirmadas', formatCurrency(totals.income / 100)],
+        ['Saídas confirmadas', formatCurrency(totals.expenses / 100)],
+        ['Saldo realizado', formatCurrency((totals.income - totals.expenses) / 100)],
+        ['Total pendente', formatCurrency(totals.pending / 100)]
+    ].forEach(([label, value]) => {
+        summary.append(makeElement('dt', '', label), makeElement('dd', '', value));
+    });
+    sheet.appendChild(summary);
+
+    const table = document.createElement('table');
+    table.className = 'price-print-table finance-print-table';
+    const head = document.createElement('thead');
+    const headerRow = document.createElement('tr');
+    ['Data', 'Tipo', 'Descrição', 'Categoria', 'Situação', 'Origem', 'Valor']
+        .forEach((label) => headerRow.appendChild(makeElement('th', '', label)));
+    head.appendChild(headerRow);
+    table.appendChild(head);
+
+    const body = document.createElement('tbody');
+    if (rows.length) {
+        rows.forEach((item) => {
+            const row = document.createElement('tr');
+            const status = item.status === 'pendente'
+                ? (item.type === 'entrada' ? 'A receber' : 'A pagar')
+                : (item.type === 'entrada' ? 'Recebido' : 'Pago');
+            [
+                item.date.split('-').reverse().join('/'),
+                item.type === 'entrada' ? 'Entrada' : 'Saída',
+                item.description,
+                item.category,
+                status,
+                item.source_type === 'manual' ? 'Lançamento manual' : 'Venda',
+                formatCurrency(item.amount)
+            ].forEach((value) => row.appendChild(makeElement('td', '', value)));
+            body.appendChild(row);
+        });
+    } else {
+        const row = document.createElement('tr');
+        const cell = makeElement('td', '', 'Nenhuma movimentação encontrada para os filtros selecionados.');
+        cell.colSpan = 7;
+        row.appendChild(cell);
+        body.appendChild(row);
+    }
+    table.appendChild(body);
+    sheet.appendChild(table);
+
+    window.addEventListener('afterprint', () => sheet.replaceChildren(), { once: true });
     window.print();
 }
 
@@ -1127,17 +1219,6 @@ function renderCostTable() {
     document.querySelectorAll('.remove-cost-btn').forEach((button) => {
         button.addEventListener('click', () => removeCostItem(button.dataset.id));
     });
-}
-
-function getCurrentTotalCost() {
-    const mat = parseFloat(document.getElementById('mat').value) || 0;
-    const labor = parseFloat(document.getElementById('labor').value) || 0;
-    const businessModel = document.getElementById('businessModel')?.value || 'produto';
-
-    const customCosts = registeredCosts.filter((item) => item.model === businessModel);
-    const customTotal = customCosts.reduce((sum, item) => sum + item.value, 0);
-
-    return mat + labor + customTotal;
 }
 
 function initCostControls() {
@@ -1235,6 +1316,7 @@ async function loadApplicationData() {
         transactions = [];
         products = [];
         sales = [];
+        customers = [];
         teamMembers = [];
         populateYearFilter();
         renderTransactionTable();
@@ -1248,6 +1330,7 @@ async function loadApplicationData() {
         loadTransactions(),
         loadProducts(),
         loadSales(),
+        loadCustomers(),
         loadTeamMembers()
     ]);
     renderOverview();
@@ -1618,6 +1701,125 @@ async function loadTeamMembers() {
     }
 }
 
+function formatCustomerCpf(cpf) {
+    const digits = cpf.replace(/\D/g, '');
+    if (digits.length !== 11) return cpf;
+    return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
+}
+
+async function loadCustomers() {
+    try {
+        const payload = await requestTransactions(getApiUrl('/api/customers'));
+        customers = payload.customers;
+        renderCustomers();
+    } catch (error) {
+        customers = [];
+        renderCustomers();
+        showListMessage('customerList', `Erro ao carregar clientes: ${error.message}`, true);
+    }
+}
+
+function renderCustomers() {
+    const list = document.getElementById('customerList');
+    document.getElementById('customerCount').textContent = String(customers.length);
+    list.replaceChildren();
+    if (!customers.length) {
+        showListMessage('customerList', 'Nenhum cliente cadastrado. Adicione os dados do primeiro cliente.');
+        return;
+    }
+
+    const paymentLabels = { cartao: 'Cartão', pix: 'PIX', dinheiro: 'Dinheiro' };
+    const statusLabels = { em_dia: 'Em dia', pendente: 'Cobrança pendente' };
+    customers.forEach((customer) => {
+        const card = makeElement('article', 'team-card customer-card');
+        const identity = makeElement('div', 'team-card-identity');
+        const initials = customer.name.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join('');
+        identity.appendChild(makeElement('span', 'team-avatar', initials));
+        const details = makeElement('div', 'team-card-details');
+        details.append(
+            makeElement('strong', 'team-name', customer.name),
+            makeElement('span', 'team-meta', `CPF: ${formatCustomerCpf(customer.cpf)}`),
+            makeElement('span', 'team-meta', customer.email),
+            makeElement('span', 'team-meta', customer.phone),
+            makeElement('span', 'team-meta', customer.address),
+            makeElement('span', 'team-meta', `Pagamento: ${paymentLabels[customer.payment_method]}`),
+        );
+        identity.appendChild(details);
+        const actions = makeElement('div', 'item-actions');
+        actions.append(
+            makeElement('span', `member-status billing-status status-${customer.billing_status}`, statusLabels[customer.billing_status]),
+            buildActionButton('Editar', 'edit-customer', customer.id),
+            buildActionButton('Excluir', 'delete-customer', customer.id, 'icon-button danger')
+        );
+        card.append(identity, actions);
+        list.appendChild(card);
+    });
+}
+
+function resetCustomerForm() {
+    document.getElementById('customerForm').reset();
+    document.getElementById('customerId').value = '';
+    document.getElementById('customerFormTitle').textContent = 'Adicionar cliente';
+    document.getElementById('cancelCustomerEdit').classList.add('hidden');
+    showFormMessage('customerMessage', '');
+}
+
+function editCustomer(customerId) {
+    const customer = customers.find((item) => item.id === customerId);
+    if (!customer) return;
+    document.getElementById('customerId').value = String(customer.id);
+    document.getElementById('customerName').value = customer.name;
+    document.getElementById('customerCpf').value = formatCustomerCpf(customer.cpf);
+    document.getElementById('customerEmail').value = customer.email;
+    document.getElementById('customerPhone').value = customer.phone;
+    document.getElementById('customerAddress').value = customer.address;
+    document.getElementById('customerPaymentMethod').value = customer.payment_method;
+    document.getElementById('customerBillingStatus').value = customer.billing_status;
+    document.getElementById('customerFormTitle').textContent = 'Editar cliente';
+    document.getElementById('cancelCustomerEdit').classList.remove('hidden');
+    document.getElementById('customerForm').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function saveCustomer(event) {
+    event.preventDefault();
+    const customerId = document.getElementById('customerId').value;
+    const payload = {
+        owner_email: getCurrentUserEmail(),
+        name: document.getElementById('customerName').value.trim(),
+        cpf: document.getElementById('customerCpf').value.trim(),
+        email: document.getElementById('customerEmail').value.trim(),
+        phone: document.getElementById('customerPhone').value.trim(),
+        address: document.getElementById('customerAddress').value.trim(),
+        payment_method: document.getElementById('customerPaymentMethod').value,
+        billing_status: document.getElementById('customerBillingStatus').value
+    };
+
+    try {
+        await requestTransactions(customerId ? `/api/customers/${customerId}` : '/api/customers', {
+            method: customerId ? 'PUT' : 'POST',
+            body: JSON.stringify(payload)
+        });
+        resetCustomerForm();
+        await loadCustomers();
+        showFormMessage('customerMessage', 'Cliente salvo com sucesso.');
+    } catch (error) {
+        showFormMessage('customerMessage', `Erro ao salvar cliente: ${error.message}`, true);
+    }
+}
+
+async function deleteCustomer(customerId) {
+    if (!window.confirm('Deseja remover este cliente?')) return;
+    try {
+        await requestTransactions(`/api/customers/${customerId}?email=${encodeURIComponent(getCurrentUserEmail())}`, {
+            method: 'DELETE'
+        });
+        await loadCustomers();
+        showFormMessage('customerMessage', 'Cliente removido.');
+    } catch (error) {
+        showFormMessage('customerMessage', `Erro ao remover cliente: ${error.message}`, true);
+    }
+}
+
 function renderTeamMembers() {
     const list = document.getElementById('teamList');
     document.getElementById('teamCount').textContent = String(teamMembers.length);
@@ -1844,6 +2046,16 @@ function initManagementControls() {
         const id = Number(button.dataset.id);
         if (button.dataset.action === 'edit-team') editTeamMember(id);
         if (button.dataset.action === 'delete-team') deleteTeamMember(id);
+    });
+
+    document.getElementById('customerForm').addEventListener('submit', saveCustomer);
+    document.getElementById('cancelCustomerEdit').addEventListener('click', resetCustomerForm);
+    document.getElementById('customerList').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-action]');
+        if (!button) return;
+        const id = Number(button.dataset.id);
+        if (button.dataset.action === 'edit-customer') editCustomer(id);
+        if (button.dataset.action === 'delete-customer') deleteCustomer(id);
     });
 
     document.getElementById('saleDate').value = getTodayDate();
