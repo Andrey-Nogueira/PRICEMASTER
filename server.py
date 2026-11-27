@@ -6,8 +6,6 @@ import mimetypes
 import os
 import re
 import sqlite3
-import urllib.error
-import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,7 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 
 ROOT = Path(__file__).resolve().parent
-DATABASE = ROOT / "data" / "infinity_price.db"
+DATABASE_PATH = ROOT / "data" / "infinity_price.db"
 HOST = "127.0.0.1"
 PORT = 5173
 TRANSACTION_TYPES = {"entrada", "saida"}
@@ -28,132 +26,204 @@ PASSWORD_HASH_ITERATIONS = 310_000
 CALCULATION_COST_TYPES = {"Materia-prima", "Mao de obra", "Servico", "Transporte", "Despesa"}
 
 
+class DatabaseCursor:
+    def __init__(self, cursor):
+        self.cursor = cursor
+        self.rowcount = cursor.rowcount
+        self.lastrowid = cursor.lastrowid
+
+    def fetchone(self):
+        try:
+            return self.cursor.fetchone()
+        finally:
+            self.cursor.close()
+
+    def fetchall(self):
+        try:
+            return self.cursor.fetchall()
+        finally:
+            self.cursor.close()
+
+
+class DatabaseConnection:
+    def __init__(self):
+        self.connection = sqlite3.connect(DATABASE_PATH, timeout=30)
+        self.connection.row_factory = sqlite3.Row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error_type, error, traceback):
+        try:
+            if error_type is None:
+                self.connection.commit()
+            else:
+                self.connection.rollback()
+        finally:
+            self.connection.close()
+
+    def execute(self, query, parameters=()):
+        cursor = self.connection.cursor()
+        cursor.execute(query, parameters)
+        result = DatabaseCursor(cursor)
+        if cursor.description is None:
+            cursor.close()
+        return result
+
+
+def database_connection():
+    return DatabaseConnection()
+
+
 def initialize_database():
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DATABASE) as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_email TEXT NOT NULL,
-                type TEXT NOT NULL CHECK (type IN ('entrada', 'saida')),
-                description TEXT NOT NULL,
-                category TEXT NOT NULL,
-                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
-                transaction_date TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('confirmada', 'pendente')),
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-            """
+    schemas = (
+        """
+        CREATE TABLE IF NOT EXISTS transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            type TEXT NOT NULL CHECK (type IN ('entrada', 'saida')),
+            description TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+            transaction_date TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('confirmada', 'pendente')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            source_type TEXT NOT NULL DEFAULT 'manual',
+            source_id INTEGER
         )
-        connection.execute(
-            "CREATE INDEX IF NOT EXISTS idx_transactions_owner_date "
-            "ON transactions (owner_email, transaction_date DESC, id DESC)"
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS accounts (
+            email TEXT PRIMARY KEY,
+            password_hash TEXT NOT NULL,
+            name TEXT NOT NULL,
+            document TEXT NOT NULL,
+            phone TEXT NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
-        transaction_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(transactions)")
-        }
-        for column, definition in (
-            ("source_type", "TEXT NOT NULL DEFAULT 'manual'"),
-            ("source_id", "INTEGER"),
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS pricing_calculations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            legacy_id TEXT,
+            name TEXT NOT NULL,
+            hourly_rate_cents INTEGER CHECK (hourly_rate_cents IS NULL OR hourly_rate_cents >= 0),
+            material_cents INTEGER NOT NULL CHECK (material_cents >= 0),
+            labor_cents INTEGER NOT NULL CHECK (labor_cents >= 0),
+            markup_basis_points INTEGER NOT NULL CHECK (markup_basis_points BETWEEN 0 AND 10000),
+            tax_basis_points INTEGER NOT NULL CHECK (tax_basis_points BETWEEN 0 AND 10000),
+            business_model TEXT NOT NULL CHECK (business_model IN ('produto', 'servico')),
+            costs_json TEXT NOT NULL,
+            final_price_cents INTEGER NOT NULL CHECK (final_price_cents >= 0),
+            total_cost_cents INTEGER NOT NULL CHECK (total_cost_cents >= 0),
+            labor_cost_cents INTEGER NOT NULL CHECK (labor_cost_cents >= 0),
+            direct_costs_cents INTEGER NOT NULL CHECK (direct_costs_cents >= 0),
+            tax_cents INTEGER NOT NULL CHECK (tax_cents >= 0),
+            profit_cents INTEGER NOT NULL CHECK (profit_cents >= 0),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (owner_email, legacy_id)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS pricing_drafts (
+            owner_email TEXT PRIMARY KEY,
+            draft_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('produto', 'servico')),
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            price_cents INTEGER NOT NULL CHECK (price_cents > 0),
+            stock_quantity INTEGER CHECK (stock_quantity IS NULL OR stock_quantity >= 0),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS sales (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+            product_name TEXT NOT NULL,
+            product_kind TEXT NOT NULL CHECK (product_kind IN ('produto', 'servico')),
+            quantity INTEGER NOT NULL CHECK (quantity > 0),
+            unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents > 0),
+            total_cents INTEGER NOT NULL CHECK (total_cents > 0),
+            customer_name TEXT NOT NULL,
+            sale_date TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pendente', 'paga', 'cancelada')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            demo_payment_token TEXT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS team_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            email TEXT NOT NULL,
+            phone TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK (status IN ('ativo', 'inativo')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (owner_email, email)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS customers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_email TEXT NOT NULL,
+            name TEXT NOT NULL,
+            cpf TEXT NOT NULL,
+            email TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            address TEXT NOT NULL,
+            payment_method TEXT NOT NULL CHECK (payment_method IN ('cartao', 'pix', 'dinheiro')),
+            billing_status TEXT NOT NULL CHECK (billing_status IN ('pendente', 'em_dia')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (owner_email, cpf)
+        )
+        """,
+    )
+    indexes = (
+        "CREATE INDEX IF NOT EXISTS idx_transactions_owner_date "
+        "ON transactions (owner_email, transaction_date DESC, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_calculations_owner_date "
+        "ON pricing_calculations (owner_email, updated_at DESC, id DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_products_owner_name "
+        "ON products (owner_email, name)",
+        "CREATE INDEX IF NOT EXISTS idx_sales_owner_date "
+        "ON sales (owner_email, sale_date DESC, id DESC)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_demo_payment_token "
+        "ON sales (demo_payment_token) WHERE demo_payment_token IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_team_owner_name "
+        "ON team_members (owner_email, name)",
+        "CREATE INDEX IF NOT EXISTS idx_customers_owner_name "
+        "ON customers (owner_email, name)",
+    )
+    with database_connection() as connection:
+        for schema in schemas:
+            connection.execute(schema)
+        for table, columns in (
+            ("transactions", {"source_type": "TEXT NOT NULL DEFAULT 'manual'", "source_id": "INTEGER"}),
+            ("sales", {"demo_payment_token": "TEXT"}),
         ):
-            if column not in transaction_columns:
-                connection.execute(f"ALTER TABLE transactions ADD COLUMN {column} {definition}")
-        connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS accounts (
-                email TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                name TEXT NOT NULL,
-                document TEXT NOT NULL,
-                phone TEXT NOT NULL DEFAULT '',
-                address TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS pricing_calculations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_email TEXT NOT NULL,
-                legacy_id TEXT,
-                name TEXT NOT NULL,
-                hourly_rate_cents INTEGER CHECK (hourly_rate_cents IS NULL OR hourly_rate_cents >= 0),
-                material_cents INTEGER NOT NULL CHECK (material_cents >= 0),
-                labor_cents INTEGER NOT NULL CHECK (labor_cents >= 0),
-                markup_basis_points INTEGER NOT NULL CHECK (markup_basis_points BETWEEN 0 AND 10000),
-                tax_basis_points INTEGER NOT NULL CHECK (tax_basis_points BETWEEN 0 AND 10000),
-                business_model TEXT NOT NULL CHECK (business_model IN ('produto', 'servico')),
-                costs_json TEXT NOT NULL,
-                final_price_cents INTEGER NOT NULL CHECK (final_price_cents >= 0),
-                total_cost_cents INTEGER NOT NULL CHECK (total_cost_cents >= 0),
-                labor_cost_cents INTEGER NOT NULL CHECK (labor_cost_cents >= 0),
-                direct_costs_cents INTEGER NOT NULL CHECK (direct_costs_cents >= 0),
-                tax_cents INTEGER NOT NULL CHECK (tax_cents >= 0),
-                profit_cents INTEGER NOT NULL CHECK (profit_cents >= 0),
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (owner_email, legacy_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_calculations_owner_date
-                ON pricing_calculations (owner_email, updated_at DESC, id DESC);
-            CREATE TABLE IF NOT EXISTS pricing_drafts (
-                owner_email TEXT PRIMARY KEY,
-                draft_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS products (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_email TEXT NOT NULL,
-                kind TEXT NOT NULL CHECK (kind IN ('produto', 'servico')),
-                name TEXT NOT NULL,
-                category TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                price_cents INTEGER NOT NULL CHECK (price_cents > 0),
-                stock_quantity INTEGER CHECK (stock_quantity IS NULL OR stock_quantity >= 0),
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_products_owner_name
-                ON products (owner_email, name);
-            CREATE TABLE IF NOT EXISTS sales (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_email TEXT NOT NULL,
-                product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
-                product_name TEXT NOT NULL,
-                product_kind TEXT NOT NULL CHECK (product_kind IN ('produto', 'servico')),
-                quantity INTEGER NOT NULL CHECK (quantity > 0),
-                unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents > 0),
-                total_cents INTEGER NOT NULL CHECK (total_cents > 0),
-                customer_name TEXT NOT NULL,
-                sale_date TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('pendente', 'paga', 'cancelada')),
-                payment_preference_id TEXT,
-                payment_url TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_sales_owner_date
-                ON sales (owner_email, sale_date DESC, id DESC);
-            CREATE TABLE IF NOT EXISTS team_members (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_email TEXT NOT NULL,
-                name TEXT NOT NULL,
-                role TEXT NOT NULL,
-                email TEXT NOT NULL,
-                phone TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL CHECK (status IN ('ativo', 'inativo')),
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (owner_email, email)
-            );
-            CREATE INDEX IF NOT EXISTS idx_team_owner_name
-                ON team_members (owner_email, name);
-            """
-        )
-        sale_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(sales)")
-        }
-        if "demo_payment_token" not in sale_columns:
-            connection.execute("ALTER TABLE sales ADD COLUMN demo_payment_token TEXT")
-        connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_demo_payment_token "
-            "ON sales (demo_payment_token) WHERE demo_payment_token IS NOT NULL"
-        )
+            existing_columns = {
+                row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for column, definition in columns.items():
+                if column not in existing_columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        for index in indexes:
+            connection.execute(index)
 
 
 class ApplicationHandler(BaseHTTPRequestHandler):
@@ -428,7 +498,6 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             )
             if cursor.rowcount == 0:
                 return None
-        connection.row_factory = sqlite3.Row
         row = connection.execute(
             "SELECT * FROM pricing_calculations WHERE id = ? AND owner_email = ?",
             (calculation_id, owner_email),
@@ -489,7 +558,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 connection.execute(
                     """
                     INSERT INTO accounts (email, password_hash, name, document, phone, address)
@@ -497,7 +566,6 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                     """,
                     (email, self.hash_password(password), name, document, phone, address),
                 )
-                connection.row_factory = sqlite3.Row
                 account = connection.execute(
                     "SELECT email, name, document, phone, address FROM accounts WHERE email = ?",
                     (email,),
@@ -506,7 +574,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "Já existe uma conta cadastrada com este e-mail."})
             return
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível registrar a conta no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível registrar a conta no banco local."})
             return
         self.send_json(201, {"user": self.public_account(account), "message": "Cadastro realizado com sucesso."})
 
@@ -522,14 +590,13 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
-                connection.row_factory = sqlite3.Row
+            with database_connection() as connection:
                 account = connection.execute(
                     "SELECT email, password_hash, name, document, phone, address FROM accounts WHERE email = ?",
                     (email,),
                 ).fetchone()
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível acessar as contas no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível acessar as contas no banco local."})
             return
         if not account or not self.verify_password(password, account["password_hash"]):
             self.send_json(401, {"error": "E-mail ou senha inválidos."})
@@ -550,7 +617,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 cursor = connection.execute(
                     """
                     UPDATE accounts
@@ -571,7 +638,6 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                             f"UPDATE {table} SET owner_email = ? WHERE owner_email = ?",
                             (email, old_email),
                         )
-                connection.row_factory = sqlite3.Row
                 account = connection.execute(
                     "SELECT email, name, document, phone, address FROM accounts WHERE email = ?",
                     (email,),
@@ -580,7 +646,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "Já existe uma conta cadastrada com este e-mail."})
             return
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível atualizar a conta no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível atualizar a conta no banco local."})
             return
         self.send_json(200, {"user": self.public_account(account), "message": "Cadastro atualizado com sucesso."})
 
@@ -596,7 +662,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 calculation = self.save_calculation(
                     connection, owner_email, payload, calculation_id, legacy_id
                 )
@@ -607,7 +673,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "Este cálculo já foi importado."})
             return
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível salvar o cálculo no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível salvar o cálculo no banco local."})
             return
         if calculation is None:
             self.send_json(404, {"error": "Cálculo não encontrado."})
@@ -681,7 +747,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 connection.execute(
                     """
                     INSERT INTO pricing_drafts (owner_email, draft_json, updated_at)
@@ -693,9 +759,9 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                     (owner_email, draft_json),
                 )
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível salvar o rascunho no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível salvar o rascunho no banco local."})
             return
-        self.send_json(200, {"message": "Rascunho salvo no banco SQLite."})
+        self.send_json(200, {"message": "Rascunho salvo no banco local."})
 
     def import_pricing_calculations(self):
         try:
@@ -710,7 +776,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
 
         imported = 0
         try:
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 for calculation in calculations:
                     if not isinstance(calculation, dict):
                         raise ValueError("Um dos cálculos antigos é inválido.")
@@ -729,9 +795,9 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "Não foi possível importar os cálculos antigos."})
             return
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível importar os cálculos para o banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível importar os cálculos para o banco local."})
             return
-        self.send_json(200, {"imported": imported, "message": "Histórico importado para o banco SQLite."})
+        self.send_json(200, {"imported": imported, "message": "Histórico importado para o banco local."})
 
     def save_product(self, product_id=None):
         try:
@@ -758,7 +824,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "Os dados do item são inválidos."})
             return
 
-        with sqlite3.connect(DATABASE) as connection:
+        with database_connection() as connection:
             if product_id is not None:
                 cursor = connection.execute(
                     """
@@ -804,7 +870,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 if member_id is None:
                     cursor = connection.execute(
                         """
@@ -832,6 +898,73 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "Já existe um integrante cadastrado com esse e-mail."})
             return
         self.send_json(response_status, {"id": member_id, "message": "Integrante salvo."})
+
+    def save_customer(self, customer_id=None):
+        try:
+            payload = self.read_json_payload()
+            owner_email = self.get_owner_email({"email": [payload.get("owner_email", "")]})
+            name = self.validate_text(payload.get("name"), "o nome")
+            cpf_value = self.validate_text(payload.get("cpf"), "o CPF", 14)
+            if not re.fullmatch(r"[0-9.\-\s]+", cpf_value):
+                raise ValueError("Informe um CPF válido.")
+            cpf = re.sub(r"[^0-9]", "", cpf_value)
+            if len(cpf) != 11:
+                raise ValueError("Informe um CPF com 11 números.")
+            email = self.validate_text(payload.get("email"), "um e-mail", 254).lower()
+            if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+                raise ValueError("Informe um e-mail válido para o cliente.")
+            phone = self.validate_text(payload.get("phone"), "o telefone", 40)
+            address = self.validate_text(payload.get("address"), "o endereço", 300)
+            payment_method = payload.get("payment_method")
+            if not isinstance(payment_method, str) or payment_method not in {"cartao", "pix", "dinheiro"}:
+                raise ValueError("Selecione uma forma de pagamento válida.")
+            billing_status = payload.get("billing_status")
+            if not isinstance(billing_status, str) or billing_status not in {"pendente", "em_dia"}:
+                raise ValueError("Selecione uma situação de cobrança válida.")
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError, AttributeError) as error:
+            self.send_json(400, {"error": str(error) or "Os dados do cliente são inválidos."})
+            return
+
+        try:
+            with database_connection() as connection:
+                if customer_id is None:
+                    cursor = connection.execute(
+                        """
+                        INSERT INTO customers
+                            (owner_email, name, cpf, email, phone, address, payment_method, billing_status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            owner_email, name, cpf, email, phone, address,
+                            payment_method, billing_status,
+                        ),
+                    )
+                    customer_id = cursor.lastrowid
+                    response_status = 201
+                else:
+                    cursor = connection.execute(
+                        """
+                        UPDATE customers
+                        SET name = ?, cpf = ?, email = ?, phone = ?, address = ?,
+                            payment_method = ?, billing_status = ?
+                        WHERE id = ? AND owner_email = ?
+                        """,
+                        (
+                            name, cpf, email, phone, address, payment_method, billing_status,
+                            customer_id, owner_email,
+                        ),
+                    )
+                    if cursor.rowcount == 0:
+                        self.send_json(404, {"error": "Cliente não encontrado."})
+                        return
+                    response_status = 200
+        except sqlite3.IntegrityError:
+            self.send_json(409, {"error": "Já existe um cliente cadastrado com este CPF."})
+            return
+        except sqlite3.Error:
+            self.send_json(500, {"error": "Não foi possível salvar o cliente no banco local."})
+            return
+        self.send_json(response_status, {"id": customer_id, "message": "Cliente salvo."})
 
     def save_sale(self):
         try:
@@ -863,8 +996,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
-                connection.row_factory = sqlite3.Row
+            with database_connection() as connection:
                 product = None
                 if product_id is not None:
                     product = connection.execute(
@@ -914,7 +1046,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                         (owner_email, f"Venda #{sale_id} - {product_name}", total_cents, sale_date, sale_id),
                     )
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível salvar a venda no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível salvar a venda no banco local."})
             return
         self.send_json(201, {"id": sale_id, "message": "Venda registrada."})
 
@@ -930,8 +1062,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "A situação da venda é inválida."})
             return
 
-        with sqlite3.connect(DATABASE) as connection:
-            connection.row_factory = sqlite3.Row
+        with database_connection() as connection:
             sale = connection.execute(
                 "SELECT * FROM sales WHERE id = ? AND owner_email = ?",
                 (sale_id, owner_email),
@@ -968,116 +1099,6 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                 )
         self.send_json(200, {"message": "Situação da venda atualizada."})
 
-    def create_payment_link(self, sale_id):
-        try:
-            payload = self.read_json_payload()
-            owner_email = self.get_owner_email({"email": [payload.get("email", "")]})
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError, AttributeError) as error:
-            self.send_json(400, {"error": str(error) or "Não foi possível validar a conta."})
-            return
-
-        with sqlite3.connect(DATABASE) as connection:
-            connection.row_factory = sqlite3.Row
-            sale = connection.execute(
-                "SELECT * FROM sales WHERE id = ? AND owner_email = ?",
-                (sale_id, owner_email),
-            ).fetchone()
-            if not sale:
-                self.send_json(404, {"error": "Venda não encontrada."})
-                return
-            if sale["status"] != "pendente":
-                self.send_json(409, {"error": "Só é possível gerar cobrança para uma venda pendente."})
-                return
-            if sale["payment_url"]:
-                self.send_json(
-                    200,
-                    {
-                        "id": sale["payment_preference_id"],
-                        "url": sale["payment_url"],
-                        "message": "Link de pagamento já existente.",
-                    },
-                )
-                return
-
-        access_token = os.environ.get("MP_ACCESS_TOKEN", "").strip()
-        if not access_token:
-            self.send_json(
-                503,
-                {
-                    "error": (
-                        "Para gerar cobranças reais, configure MP_ACCESS_TOKEN no ambiente "
-                        "do servidor com um token privado de produção ou teste do Mercado Pago."
-                    )
-                },
-            )
-            return
-
-        preference = {
-            "items": [
-                {
-                    "title": sale["product_name"][:256],
-                    "quantity": sale["quantity"],
-                    "unit_price": sale["unit_price_cents"] / 100,
-                    "currency_id": "BRL",
-                }
-            ],
-            "external_reference": f"infinity-price-sale-{sale_id}",
-            "metadata": {
-                "owner_email": owner_email,
-                "sale_id": sale_id,
-            },
-        }
-        request = urllib.request.Request(
-            "https://api.mercadopago.com/checkout/preferences",
-            data=json.dumps(preference).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-                "X-Idempotency-Key": str(uuid4()),
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                mercado_response = json.loads(response.read())
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            self.send_json(
-                502,
-                {"error": "O Mercado Pago não conseguiu gerar o link. Confira sua conexão e o token configurado."},
-            )
-            return
-
-        preference_id = mercado_response.get("id")
-        payment_url = mercado_response.get("init_point")
-        if not isinstance(preference_id, str) or not isinstance(payment_url, str) or not payment_url.startswith("https://"):
-            self.send_json(502, {"error": "O Mercado Pago não retornou um link de pagamento válido."})
-            return
-
-        with sqlite3.connect(DATABASE) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE sales SET payment_preference_id = ?, payment_url = ?
-                WHERE id = ? AND owner_email = ? AND status = 'pendente'
-                    AND payment_url IS NULL
-                """,
-                (preference_id, payment_url, sale_id, owner_email),
-            )
-            if cursor.rowcount == 0:
-                current = connection.execute(
-                    "SELECT payment_preference_id, payment_url FROM sales WHERE id = ? AND owner_email = ?",
-                    (sale_id, owner_email),
-                ).fetchone()
-                if not current:
-                    self.send_json(404, {"error": "Venda não encontrada."})
-                    return
-                if current["payment_url"]:
-                    preference_id = current["payment_preference_id"]
-                    payment_url = current["payment_url"]
-                else:
-                    self.send_json(409, {"error": "A venda foi alterada e não pode mais receber uma cobrança."})
-                    return
-        self.send_json(201, {"id": preference_id, "url": payment_url, "message": "Link de pagamento criado."})
-
     def create_demo_payment_link(self, sale_id):
         try:
             payload = self.read_json_payload()
@@ -1087,8 +1108,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with sqlite3.connect(DATABASE) as connection:
-                connection.row_factory = sqlite3.Row
+            with database_connection() as connection:
                 sale = connection.execute(
                     "SELECT status, demo_payment_token FROM sales WHERE id = ? AND owner_email = ?",
                     (sale_id, owner_email),
@@ -1120,7 +1140,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                         return
                     token = current["demo_payment_token"]
         except sqlite3.Error:
-            self.send_json(500, {"error": "Não foi possível criar o link de demonstração no banco SQLite."})
+            self.send_json(500, {"error": "Não foi possível criar o link de demonstração no banco local."})
             return
 
         self.send_json(
@@ -1133,8 +1153,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
 
     def serve_demo_payment_page(self, token):
         try:
-            with sqlite3.connect(DATABASE) as connection:
-                connection.row_factory = sqlite3.Row
+            with database_connection() as connection:
                 sale = connection.execute(
                     """
                     SELECT id, product_name, quantity, unit_price_cents, total_cents,
@@ -1221,18 +1240,18 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": str(error)})
                 return
             try:
-                with sqlite3.connect(DATABASE) as connection:
+                with database_connection() as connection:
                     row = connection.execute(
                         "SELECT draft_json FROM pricing_drafts WHERE owner_email = ?",
                         (owner_email,),
                     ).fetchone()
             except sqlite3.Error:
-                self.send_json(500, {"error": "Não foi possível carregar o rascunho do banco SQLite."})
+                self.send_json(500, {"error": "Não foi possível carregar o rascunho do banco local."})
                 return
             try:
-                draft = json.loads(row[0]) if row else None
+                draft = json.loads(row["draft_json"]) if row else None
             except (TypeError, json.JSONDecodeError):
-                self.send_json(500, {"error": "O rascunho salvo está inválido no banco SQLite."})
+                self.send_json(500, {"error": "O rascunho salvo está inválido no banco local."})
                 return
             self.send_json(200, {"draft": draft})
             return
@@ -1244,14 +1263,13 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": str(error)})
                 return
             try:
-                with sqlite3.connect(DATABASE) as connection:
-                    connection.row_factory = sqlite3.Row
+                with database_connection() as connection:
                     account = connection.execute(
                         "SELECT email, name, document, phone, address FROM accounts WHERE email = ?",
                         (email,),
                     ).fetchone()
             except sqlite3.Error:
-                self.send_json(500, {"error": "Não foi possível acessar as contas no banco SQLite."})
+                self.send_json(500, {"error": "Não foi possível acessar as contas no banco local."})
                 return
             if not account:
                 self.send_json(404, {"error": "Conta não encontrada."})
@@ -1266,8 +1284,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": str(error)})
                 return
             try:
-                with sqlite3.connect(DATABASE) as connection:
-                    connection.row_factory = sqlite3.Row
+                with database_connection() as connection:
                     rows = connection.execute(
                         """
                         SELECT * FROM pricing_calculations
@@ -1276,12 +1293,12 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                         (owner_email,),
                     ).fetchall()
             except sqlite3.Error:
-                self.send_json(500, {"error": "Não foi possível carregar o histórico do banco SQLite."})
+                self.send_json(500, {"error": "Não foi possível carregar o histórico do banco local."})
                 return
             try:
                 calculations = [self.calculation_response(row) for row in rows]
             except (KeyError, TypeError, json.JSONDecodeError):
-                self.send_json(500, {"error": "O histórico contém um cálculo inválido no banco SQLite."})
+                self.send_json(500, {"error": "O histórico contém um cálculo inválido no banco local."})
                 return
             self.send_json(200, {"calculations": calculations})
             return
@@ -1293,8 +1310,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"error": str(error)})
                 return
 
-            with sqlite3.connect(DATABASE) as connection:
-                connection.row_factory = sqlite3.Row
+            with database_connection() as connection:
                 rows = connection.execute(
                     """
                     SELECT id, type, description, category, amount_cents,
@@ -1325,19 +1341,18 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if parsed.path in {"/api/products", "/api/sales", "/api/team"}:
+        if parsed.path in {"/api/products", "/api/sales", "/api/team", "/api/customers"}:
             try:
                 owner_email = self.get_owner_email(parse_qs(parsed.query))
             except ValueError as error:
                 self.send_json(400, {"error": str(error)})
                 return
-            with sqlite3.connect(DATABASE) as connection:
-                connection.row_factory = sqlite3.Row
+            with database_connection() as connection:
                 if parsed.path == "/api/products":
                     rows = connection.execute(
                         """
                         SELECT id, kind, name, category, description, price_cents, stock_quantity
-                        FROM products WHERE owner_email = ? ORDER BY name COLLATE NOCASE
+                        FROM products WHERE owner_email = ? ORDER BY LOWER(name)
                         """,
                         (owner_email,),
                     ).fetchall()
@@ -1355,8 +1370,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                     rows = connection.execute(
                         """
                         SELECT id, product_id, product_name, product_kind, quantity, unit_price_cents,
-                               total_cents, customer_name, sale_date, status, payment_url,
-                               payment_preference_id, demo_payment_token
+                               total_cents, customer_name, sale_date, status, demo_payment_token
                         FROM sales WHERE owner_email = ? ORDER BY sale_date DESC, id DESC
                         """,
                         (owner_email,),
@@ -1369,8 +1383,6 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                                 "quantity": row["quantity"], "unit_price": row["unit_price_cents"] / 100,
                                 "total": row["total_cents"] / 100, "customer_name": row["customer_name"],
                                 "date": row["sale_date"], "status": row["status"],
-                                "payment_url": row["payment_url"],
-                                "payment_preference_id": row["payment_preference_id"],
                                 "demo_payment_url": (
                                     f"/demo-payment/{row['demo_payment_token']}"
                                     if row["demo_payment_token"] else None
@@ -1379,11 +1391,11 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                             for row in rows
                         ]
                     }
-                else:
+                elif parsed.path == "/api/team":
                     rows = connection.execute(
                         """
                         SELECT id, name, role, email, phone, status
-                        FROM team_members WHERE owner_email = ? ORDER BY name COLLATE NOCASE
+                        FROM team_members WHERE owner_email = ? ORDER BY LOWER(name)
                         """,
                         (owner_email,),
                     ).fetchall()
@@ -1392,6 +1404,25 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                             {
                                 "id": row["id"], "name": row["name"], "role": row["role"],
                                 "email": row["email"], "phone": row["phone"], "status": row["status"],
+                            }
+                            for row in rows
+                        ]
+                    }
+                else:
+                    rows = connection.execute(
+                        """
+                        SELECT id, name, cpf, email, phone, address, payment_method, billing_status
+                        FROM customers WHERE owner_email = ? ORDER BY LOWER(name), id
+                        """,
+                        (owner_email,),
+                    ).fetchall()
+                    result = {
+                        "customers": [
+                            {
+                                "id": row["id"], "name": row["name"], "cpf": row["cpf"],
+                                "email": row["email"], "phone": row["phone"],
+                                "address": row["address"], "payment_method": row["payment_method"],
+                                "billing_status": row["billing_status"],
                             }
                             for row in rows
                         ]
@@ -1418,10 +1449,6 @@ class ApplicationHandler(BaseHTTPRequestHandler):
         if path == "/api/calculations/import":
             self.import_pricing_calculations()
             return
-        sale_payment_match = re.fullmatch(r"/api/sales/(\d+)/payment-link", path)
-        if sale_payment_match:
-            self.create_payment_link(int(sale_payment_match.group(1)))
-            return
         demo_payment_match = re.fullmatch(r"/api/sales/(\d+)/demo-payment-link", path)
         if demo_payment_match:
             self.create_demo_payment_link(int(demo_payment_match.group(1)))
@@ -1431,6 +1458,9 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/team":
             self.save_team_member()
+            return
+        if path == "/api/customers":
+            self.save_customer()
             return
         if path == "/api/sales":
             self.save_sale()
@@ -1487,7 +1517,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "O valor deve ser de pelo menos R$ 0,01."})
             return
 
-        with sqlite3.connect(DATABASE) as connection:
+        with database_connection() as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO transactions (
@@ -1511,14 +1541,15 @@ class ApplicationHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         product_match = re.fullmatch(r"/api/products/(\d+)", parsed.path)
         member_match = re.fullmatch(r"/api/team/(\d+)", parsed.path)
+        customer_match = re.fullmatch(r"/api/customers/(\d+)", parsed.path)
         transaction_match = re.fullmatch(r"/api/transactions/(\d+)", parsed.path)
-        if product_match or member_match:
+        if product_match or member_match or customer_match:
             try:
                 owner_email = self.get_owner_email(parse_qs(parsed.query))
             except ValueError as error:
                 self.send_json(400, {"error": str(error)})
                 return
-            with sqlite3.connect(DATABASE) as connection:
+            with database_connection() as connection:
                 if product_match:
                     product_id = int(product_match.group(1))
                     has_sales = connection.execute(
@@ -1535,12 +1566,20 @@ class ApplicationHandler(BaseHTTPRequestHandler):
                     missing_message = "Item do catálogo não encontrado."
                     success_message = "Item removido do catálogo."
                 else:
-                    cursor = connection.execute(
-                        "DELETE FROM team_members WHERE id = ? AND owner_email = ?",
-                        (int(member_match.group(1)), owner_email),
-                    )
-                    missing_message = "Integrante da equipe não encontrado."
-                    success_message = "Integrante removido."
+                    if member_match:
+                        cursor = connection.execute(
+                            "DELETE FROM team_members WHERE id = ? AND owner_email = ?",
+                            (int(member_match.group(1)), owner_email),
+                        )
+                        missing_message = "Integrante da equipe não encontrado."
+                        success_message = "Integrante removido."
+                    else:
+                        cursor = connection.execute(
+                            "DELETE FROM customers WHERE id = ? AND owner_email = ?",
+                            (int(customer_match.group(1)), owner_email),
+                        )
+                        missing_message = "Cliente não encontrado."
+                        success_message = "Cliente removido."
             if cursor.rowcount == 0:
                 self.send_json(404, {"error": missing_message})
                 return
@@ -1558,7 +1597,7 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error)})
             return
 
-        with sqlite3.connect(DATABASE) as connection:
+        with database_connection() as connection:
             cursor = connection.execute(
                 """
                 DELETE FROM transactions
@@ -1585,11 +1624,14 @@ class ApplicationHandler(BaseHTTPRequestHandler):
             return
         product_match = re.fullmatch(r"/api/products/(\d+)", path)
         member_match = re.fullmatch(r"/api/team/(\d+)", path)
+        customer_match = re.fullmatch(r"/api/customers/(\d+)", path)
         sale_match = re.fullmatch(r"/api/sales/(\d+)/status", path)
         if product_match:
             self.save_product(int(product_match.group(1)))
         elif member_match:
             self.save_team_member(int(member_match.group(1)))
+        elif customer_match:
+            self.save_customer(int(customer_match.group(1)))
         elif sale_match:
             self.update_sale_status(int(sale_match.group(1)))
         else:
@@ -1615,7 +1657,7 @@ if __name__ == "__main__":
     initialize_database()
     server = ThreadingHTTPServer((HOST, PORT), ApplicationHandler)
     print(f"Infinity Price disponível em http://localhost:{PORT}")
-    print(f"Banco SQLite: {DATABASE}")
+    print(f"SQLite: {DATABASE_PATH}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
