@@ -66,6 +66,7 @@
 
                 <button type="submit" class="action-btn auth-submit">Cadastrar</button>
             </form>
+
         </div>
     </div>
 
@@ -87,6 +88,7 @@
                 <button class="view-tab active" type="button" data-view="dashboardView" aria-current="page"><i class="fas fa-house"></i><span>Visão geral</span></button>
                 <button class="view-tab" type="button" data-view="catalogView"><i class="fas fa-boxes-stacked"></i><span>Catálogo</span></button>
                 <button class="view-tab" type="button" data-view="salesView"><i class="fas fa-chart-line"></i><span>Vendas</span></button>
+                <button class="view-tab" type="button" data-view="customersView"><i class="fas fa-user-group" aria-hidden="true"></i><span>Clientes</span></button>
                 <button class="view-tab" type="button" data-view="teamView"><i class="fas fa-users" aria-hidden="true"></i><span>Equipe</span></button>
                 <button class="view-tab" type="button" data-view="statementView"><i class="fas fa-arrow-right-arrow-left"></i><span>Extrato</span></button>
             </nav>
@@ -413,13 +415,68 @@
                             <select id="saleInitialStatus"><option value="pendente">Aguardando pagamento</option><option value="paga">Já recebida</option></select>
                         </div>
                         <div class="sale-total-box"><span>Total do pedido</span><strong id="saleTotal">R$ 0,00</strong></div>
-                        <button id="saleSubmit" class="primary-btn form-submit" type="submit"><i class="fas fa-check"></i> Registrar pedido</button>
+                        <button class="primary-btn form-submit" type="submit"><i class="fas fa-check"></i> Registrar pedido</button>
                         <p id="saleMessage" class="form-message hidden" role="status" aria-live="polite"></p>
                         <p class="helper-note"><i class="fas fa-circle-info"></i> Gere um link de pagamento demonstrativo para compartilhar o resumo do pedido. Ele não processa pagamentos e, por usar o localhost, só pode ser aberto neste computador.</p>
                     </form>
                     <section class="card sales-results">
                         <div class="section-heading"><div><span class="section-kicker">Seu histórico</span><h3>Pedidos recentes</h3></div><label class="sales-filter"><span>Status</span><select id="salesFilter"><option value="todas">Todos</option><option value="pendente">Em aberto</option><option value="paga">Pagos</option><option value="cancelada">Cancelados</option></select></label></div>
                         <div id="salesList" class="sales-list"></div>
+                    </section>
+                </div>
+            </section>
+
+            <section id="customersView" class="view-panel hidden">
+                <div class="page-section-heading">
+                    <span class="section-kicker">Gestão de clientes</span>
+                    <h2>Organize os dados e as cobranças dos clientes.</h2>
+                    <p>Cadastre contatos, escolha a forma de pagamento e acompanhe a situação de cada cobrança.</p>
+                </div>
+                <div class="management-layout">
+                    <form id="customerForm" class="card management-form">
+                        <div class="section-heading"><div><span class="section-kicker">Cadastro local</span><h3 id="customerFormTitle">Adicionar cliente</h3></div></div>
+                        <input id="customerId" type="hidden">
+                        <div class="input-wrapper">
+                            <label for="customerName">Nome</label>
+                            <input id="customerName" type="text" maxlength="200" placeholder="Nome do cliente" required>
+                        </div>
+                        <div class="input-wrapper">
+                            <label for="customerCpf">CPF</label>
+                            <input id="customerCpf" type="text" maxlength="14" inputmode="numeric" placeholder="000.000.000-00" required>
+                        </div>
+                        <div class="input-wrapper">
+                            <label for="customerEmail">E-mail</label>
+                            <input id="customerEmail" type="email" maxlength="254" placeholder="cliente@exemplo.com" required>
+                        </div>
+                        <div class="input-wrapper">
+                            <label for="customerPhone">Número de telefone</label>
+                            <input id="customerPhone" type="tel" maxlength="40" placeholder="(00) 00000-0000" required>
+                        </div>
+                        <div class="input-wrapper">
+                            <label for="customerAddress">Endereço</label>
+                            <textarea id="customerAddress" maxlength="300" rows="3" placeholder="Rua, número, bairro, cidade" required></textarea>
+                        </div>
+                        <div class="input-wrapper">
+                            <label for="customerPaymentMethod">Forma de pagamento</label>
+                            <select id="customerPaymentMethod" required>
+                                <option value="cartao">Cartão</option>
+                                <option value="pix">PIX</option>
+                                <option value="dinheiro">Dinheiro</option>
+                            </select>
+                        </div>
+                        <div class="input-wrapper">
+                            <label for="customerBillingStatus">Situação da cobrança</label>
+                            <select id="customerBillingStatus" required>
+                                <option value="em_dia">Em dia</option>
+                                <option value="pendente">Cobrança pendente</option>
+                            </select>
+                        </div>
+                        <div class="form-actions"><button id="cancelCustomerEdit" class="secondary-btn hidden" type="button">Cancelar</button><button class="primary-btn" type="submit"><i class="fas fa-user-plus"></i> Salvar cliente</button></div>
+                        <p id="customerMessage" class="form-message hidden" role="status" aria-live="polite"></p>
+                    </form>
+                    <section class="card customer-results">
+                        <div class="section-heading"><div><span class="section-kicker">Pessoas</span><h3>Clientes <span id="customerCount" class="count-badge">0</span></h3></div></div>
+                        <div id="customerList" class="customer-list"></div>
                     </section>
                 </div>
             </section>
@@ -544,3 +601,4 @@
     <script src="index.js"></script>
 </body>
 </html>
+
